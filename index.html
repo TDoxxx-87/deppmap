@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="utf-8" />
+    <title>Vermessungsbüro - Komplettsystem</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.9.0/proj4.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.4-beta.1/dist-browser/geotiff.min.js"></script>
+
+    <style>
+        body { margin: 0; padding: 0; font-family: Arial, sans-serif; overflow: hidden; }
+        #map { width: 100vw; height: 100vh; background: #ddd; }
+        .control-box {
+            position: absolute; top: 10px; right: 10px; z-index: 2000;
+            background: rgba(255,255,255,0.95); padding: 15px; border-radius: 8px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.3); width: 280px;
+        }
+        h4 { margin: 0 0 8px 0; font-size: 14px; color: #333; font-weight: bold; border-left: 4px solid #0078A8; padding-left: 6px; }
+        #measure-btn {
+            width: 100%; padding: 12px; background: #0078A8; color: white; border: none;
+            border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 14px;
+        }
+        #measure-btn.active { background: #d32f2f; }
+        .table-container {
+            position: absolute; bottom: 20px; left: 10px; z-index: 2000;
+            background: white; padding: 0; border-radius: 4px;
+            box-shadow: 0 0 10px rgba(0,0,0,0.3);
+            max-height: 350px; width: 400px; display: none;
+            flex-direction: column; border: 1px solid #999;
+        }
+        .table-scroll { overflow-y: auto; flex-grow: 1; }
+        table { width: 100%; border-collapse: collapse; font-size: 12px; }
+        thead { background: #f0f0f0; position: sticky; top: 0; }
+        th, td { padding: 5px; border-bottom: 1px solid #ddd; text-align: left; }
+        #export-btn {
+            width: 100%; padding: 10px; background: #27ae60; color: white; border: none;
+            cursor: pointer; font-weight: bold; border-top: 1px solid #ccc;
+        }
+        #debug-btn {
+            margin-top: 5px; width: 100%; padding: 5px; background: #f0f0f0; color: #333; border: 1px solid #ccc; cursor: pointer; font-size: 11px;
+        }
+        #status-line { font-size: 11px; color: #cc0000; margin-top: 5px; font-style: italic; min-height: 15px; }
+    </style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="control-box">
+    <div class="control-group">
+        <h4>1. Basiskarte</h4>
+        <label><input type="radio" name="basemap" value="dop" checked> Luftbild (DOP20)</label>
+        <label><input type="radio" name="basemap" value="osm"> OpenStreetMap</label>
+        <div id="transparency-wrapper" style="margin-top:8px;">
+            <label style="font-size:11px;">Transparenz Luftbild: <span id="op-val">100%</span></label>
+            <input type="range" id="opacity-slider" min="0" max="1" step="0.1" value="1" style="width:100%">
+        </div>
+    </div>
+    <div class="control-group">
+        <h4>2. Höhenmodell</h4>
+        <label><input type="radio" name="height_source" value="dom" checked> DOM (Oberfläche)</label>
+        <label><input type="radio" name="height_source" value="dgm"> DGM (Gelände)</label>
+        <div id="status-line">Bereit.</div>
+        <button id="debug-btn">Letzte WMS‑URL testen</button>
+    </div>
+    <div class="control-group" style="margin-top:10px;">
+        <button id="measure-btn">📏 Messen starten</button>
+    </div>
+</div>
+
+<div class="table-container" id="table-box">
+    <div class="table-scroll">
+        <table id="measure-table">
+            <thead>
+                <tr><th>ID</th><th>Ost</th><th>Hoch</th><th>Höhe (m)</th></tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>
+    <button id="export-btn">💾 Exportieren (.txt)</button>
+</div>
+
+<script>
+if (typeof proj4 !== 'undefined') {
+  proj4.defs('EPSG:25833','+proj=utm +zone=33 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs');
+}
+
+/*
+ * Öffentlicher CORS‑Proxy: anstelle von localhost wird jetzt corsproxy.io
+ * verwendet. Man hängt die Ziel‑URL maskiert an den Proxy an:contentReference[oaicite:2]{index=2}.
+ * Dadurch lösen sich die CORS‑Fehler und der Browser darf die WMS‑Dienste anfragen.
+ */
+var proxyBase = 'https://corsproxy.io/';
+var wmsBaseDom = 'https://isk.geobasis-bb.de/mapproxy/bdom/service/wms?';
+var wmsBaseDgm = 'https://isk.geobasis-bb.de/mapproxy/dgm/service/wms?';
+var localTiffUrl = 'images/ffo_DGM.tif';
+
+var map = L.map('map', { center:[52.34,14.55], zoom:13, maxZoom:26 });
+var commonWmsOpts = { format:'image/png', transparent:true, version:'1.1.1', maxZoom:26, attribution:'© GeoBasis‑DE/LGB' };
+var lyrDOP = L.tileLayer.wms('https://isk.geobasis-bb.de/mapproxy/dop20_2019_2021/service/wms?', { ...commonWmsOpts, layers:'dop20_bebb_2019_2021_farbe', maxNativeZoom:20 }).addTo(map);
+var lyrOSM = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom:26, maxNativeZoom:19, attribution:'© OpenStreetMap' });
+var lyrDOM = L.tileLayer.wms(wmsBaseDom,{ ...commonWmsOpts, layers:'bebb_bdom', opacity:0 }).addTo(map);
+var lyrDGM = L.tileLayer.wms(wmsBaseDgm,{ ...commonWmsOpts, layers:'dgm', opacity:0 }).addTo(map);
+
+function updateVis(){
+  var useDom = document.querySelector('input[name=\"height_source\"]:checked').value==='dom';
+  lyrDOM.setOpacity(useDom?0:0); 
+  lyrDGM.setOpacity(useDom?0:0);
+}
+updateVis();
+document.querySelectorAll('input[name=\"height_source\"]').forEach(r=>r.addEventListener('change',updateVis));
+document.getElementsByName('basemap').forEach(r=>r.addEventListener('change',e=>{
+  if(e.target.value==='osm'){ map.addLayer(lyrOSM); map.removeLayer(lyrDOP); document.getElementById('transparency-wrapper').style.opacity='0.4'; }
+  else { map.addLayer(lyrDOP); map.removeLayer(lyrOSM); document.getElementById('transparency-wrapper').style.opacity='1'; }
+}));
+document.getElementById('opacity-slider').addEventListener('input',e=>{
+  lyrDOP.setOpacity(parseFloat(e.target.value));
+  document.getElementById('op-val').innerText=Math.round(parseFloat(e.target.value)*100)+'%';
+});
+
+// lokales TIFF laden (funktioniert nur, wenn Seite über http served wird)
+var localTiffImage=null;
+async function initLocalTiff(){
+  try{
+    const response=await fetch(localTiffUrl);
+    if(response.ok){
+      const arrayBuffer=await response.arrayBuffer();
+      const tiff=await GeoTIFF.fromArrayBuffer(arrayBuffer);
+      localTiffImage=await tiff.getImage();
+      var bbox=localTiffImage.getBoundingBox();
+      var p1=proj4('EPSG:25833','EPSG:4326',[bbox[0],bbox[1]]);
+      var p2=proj4('EPSG:25833','EPSG:4326',[bbox[2],bbox[3]]);
+      L.rectangle([[p1[1],p1[0]],[p2[1],p2[0]]],{color:'red', weight:1, fill:false, dashArray:'5,5'}).addTo(map);
+    }
+  }catch(e){
+    console.warn('Lokal:', e);
+  }
+}
+initLocalTiff();
+
+var isMeasuring=false; var currentId=10000; var lastQueryUrl='';
+var statusLine=document.getElementById('status-line');
+var pointsGroup=L.layerGroup().addTo(map);
+
+document.getElementById('measure-btn').addEventListener('click',function(){
+  isMeasuring=!isMeasuring;
+  this.innerHTML=isMeasuring?'🛑 Beenden':'📏 Messen starten';
+  this.classList.toggle('active',isMeasuring);
+  document.getElementById('map').style.cursor=isMeasuring?'crosshair':'';
+  document.getElementById('table-box').style.display=isMeasuring?'flex':'none';
+});
+document.getElementById('debug-btn').addEventListener('click',()=> lastQueryUrl?window.open(lastQueryUrl):alert('Keine URL'));
+
+map.on('click',async function(e){
+  if(!isMeasuring) return;
+  var utm = proj4('EPSG:4326','EPSG:25833',[e.latlng.lng,e.latlng.lat]);
+  var ost=utm[0]; var hoch=utm[1];
+  if(ost>1000000) ost-=33000000;
+  L.circleMarker(e.latlng,{radius:5,color:'white',weight:2,fillOpacity:1,fillColor:'red'}).addTo(pointsGroup);
+  statusLine.innerText='Frage Daten ab...';
+  // zuerst lokaler Fallback
+  var localVal=await tryLocalFallback(ost,hoch);
+  if(localVal!==null){ finishMeasurement(localVal,'(Lokal)',ost,hoch); return; }
+  var useDom=document.querySelector('input[name=\"height_source\"]:checked').value==='dom';
+  var baseUrl=useDom?wmsBaseDom:wmsBaseDgm;
+  var layer=useDom?'bebb_bdom':'dgm';
+  await fetchWMS_Robust(baseUrl,layer,ost,hoch);
+});
+
+async function fetchWMS_Robust(baseUrl,layerName,ost,hoch){
+  var delta=100.0;
+  var bbox=[ost-delta,hoch-delta,ost+delta,hoch+delta].join(',');
+  var params=[
+    'SERVICE=WMS','VERSION=1.1.1','REQUEST=GetFeatureInfo',
+    'LAYERS='+layerName,'QUERY_LAYERS='+layerName,'STYLES=',
+    'BBOX='+bbox,'FEATURE_COUNT=10',
+    'HEIGHT=101','WIDTH=101','X=50','Y=50',
+    'SRS=EPSG:25833',
+    'INFO_FORMAT=text/html'
+  ];
+  var url=baseUrl+params.join('&');
+  var fullUrl=proxyBase+encodeURIComponent(url);
+  lastQueryUrl=fullUrl;
+  try{
+    const res=await fetch(fullUrl);
+    const text=await res.text();
+    if(!res.ok) throw new Error('Server Fehler '+res.status);
+    var matches=text.match(/(-?\\d+[\\.,]\\d+)/g);
+    var foundVal=null;
+    if(matches){
+      for(var i=0;i<matches.length;i++){
+        var v=parseFloat(matches[i].replace(',','.'));
+        if(!isNaN(v) && v>-50 && v<400){ foundVal=v; break; }
+      }
+    }
+    if(foundVal!==null){
+      finishMeasurement(foundVal,'(WMS)',ost,hoch);
+    }else{
+      statusLine.innerText='Keine Daten (WMS leer)';
+      addTableRow(currentId++,ost,hoch,'Keine Daten');
+    }
+  }catch(e){
+    console.error(e);
+    statusLine.innerText='Fehler: '+e.message;
+    addTableRow(currentId++,ost,hoch,'Fehler');
+  }
+}
+
+async function tryLocalFallback(x,y){
+  if(!localTiffImage) return null;
+  const bbox=localTiffImage.getBoundingBox();
+  if(x<bbox[0]||x>bbox[2]||y<bbox[1]||y>bbox[3]) return null;
+  var origin=localTiffImage.getOrigin();
+  var resolution=localTiffImage.getResolution();
+  var px=Math.floor((x-origin[0])/resolution[0]);
+  var py=Math.floor((y-origin[1])/resolution[1]);
+  try{
+    const rasters=await localTiffImage.readRasters({window:[px,py,px+1,py+1]});
+    if(rasters[0]) return rasters[0][0];
+  }catch(e){}
+  return null;
+}
+
+function finishMeasurement(val,type,ost,hoch){
+  var hStr=val.toFixed(2).replace('.',' ,');
+  statusLine.innerText='Höhe: '+hStr+' '+type;
+  addTableRow(currentId++,ost,hoch,hStr+' '+type);
+}
+
+function addTableRow(id,x,y,z){
+  var tbody=document.querySelector('#measure-table tbody');
+  var tr=document.createElement('tr');
+  var xStr=x.toFixed(3).replace('.',',');
+  var yStr=y.toFixed(3).replace('.',',');
+  tr.innerHTML=`<td>${id}</td><td>${xStr}</td><td>${yStr}</td><td>${z}</td>`;
+  tbody.appendChild(tr);
+  document.querySelector('.table-scroll').scrollTop=document.querySelector('.table-scroll').scrollHeight;
+}
+
+document.getElementById('export-btn').addEventListener('click',function(){
+  var rows=document.querySelectorAll('#measure-table tbody tr');
+  if(!rows||rows.length===0) return alert('Keine Daten!');
+  var txt='ID\\tOst\\tHoch\\tHöhe\\r\\n';
+  rows.forEach(row=>{
+    var cols=row.querySelectorAll('td');
+    txt+=`${cols[0].innerText}\\t${cols[1].innerText}\\t${cols[2].innerText}\\t${cols[3].innerText}\\r\\n`;
+  });
+  var blob=new Blob([txt],{type:'text/plain;charset=utf-8'});
+  var link=document.createElement('a');
+  link.href=URL.createObjectURL(blob);
+  link.download='messpunkte.txt';
+  link.click();
+});
+</script>
+</body>
+</html>
