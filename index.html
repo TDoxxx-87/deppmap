@@ -92,7 +92,8 @@ if (typeof proj4 !== 'undefined') {
  * verwendet. Man hängt die Ziel‑URL maskiert an den Proxy an:contentReference[oaicite:2]{index=2}.
  * Dadurch lösen sich die CORS‑Fehler und der Browser darf die WMS‑Dienste anfragen.
  */
-var proxyBase = 'https://corsproxy.io/';
+// Verwende das aktuelle CorsProxy-Format: Ziel-URL als Query-Parameter ohne doppelte Encodierung
+var proxyBase = 'https://corsproxy.io/?url=';
 var wmsBaseDom = 'https://isk.geobasis-bb.de/mapproxy/bdom/service/wms?';
 var wmsBaseDgm = 'https://isk.geobasis-bb.de/mapproxy/dgm/service/wms?';
 var localTiffUrl = 'images/ffo_DGM.tif';
@@ -180,8 +181,9 @@ async function fetchWMS_Robust(baseUrl,layerName,ost,hoch){
     'SRS=EPSG:25833',
     'INFO_FORMAT=text/html'
   ];
-  var url=baseUrl+params.join('&');
-  var fullUrl=proxyBase+encodeURIComponent(url);
+  var url = baseUrl + params.join('&');
+  // Die vollständige URL wird nicht mehr kodiert, da CorsProxy die Roh-URL im ?url= Parameter erwartet
+  var fullUrl = proxyBase + url;
   lastQueryUrl=fullUrl;
   try{
     const res=await fetch(fullUrl);
